@@ -1,0 +1,112 @@
+name: Release Portable Build
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: false
+        type: string
+
+jobs:
+  release:
+    name: Build & Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compress to ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Full project size (pre-check)
+          $totalSize = (Get-ChildItem -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          Write-Host "Total project size: $([math]::Round($totalSize/1GB, 2)) GB"
+          Write-Host "Starting compression..."
+
+          # Compress everything into openclaw-portable.zip
+          # Using maximum compression
+          Compress-Archive -Path '*' -DestinationPath 'openclaw-portable.zip' -CompressionLevel Optimal -Force
+
+          $zipSize = (Get-Item 'openclaw-portable.zip').Length
+          Write-Host "ZIP size: $([math]::Round($zipSize/1GB, 2)) GB"
+
+      - name: Create Release
+        id: create_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: OpenClaw Portable ${{ inputs.tag || github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Split Assets
+        shell: pwsh
+        if: steps.create_release.outputs.id != ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = 'openclaw-portable.zip'
+
+          if (!(Test-Path $zipPath)) {
+            Write-Error "ZIP file not found: $zipPath"
+          }
+
+          $zipSize = (Get-Item $zipPath).Length
+          $chunkSize = 95MB  # 95MB per chunk to stay safely under 100MB GitHub limit
+          $totalChunks = [Math]::Ceiling($zipSize / $chunkSize)
+          Write-Host "ZIP size: $([math]::Round($zipSize/1MB, 1)) MB"
+          Write-Host "Splitting into $totalChunks parts ($([math]::Round($chunkSize/1MB, 0)) MB each)..."
+
+          $bytesRead = 0
+          $partNumber = 1
+
+          $fileStream = [System.IO.File]::OpenRead($zipPath)
+          $buffer = New-Object byte[] $chunkSize
+
+          try {
+            while ($bytesRead -lt $zipSize) {
+              $remaining = $zipSize - $bytesRead
+              $toRead = [Math]::Min($chunkSize, $remaining)
+              $read = $fileStream.Read($buffer, 0, $toRead)
+
+              if ($read -le 0) { break }
+
+              $partName = "openclaw-portable.zip.part{0:D2}" -f $partNumber
+              $partPath = Join-Path $env:RUNNER_TEMP $partName
+
+              [System.IO.File]::WriteAllBytes($partPath, $buffer[0..($read-1)])
+
+              # Upload each part to the release
+              $uploadUrl = "https://uploads.github.com/repos/${{ github.repository }}/releases/${{ steps.create_release.outputs.id }}/assets?name=$( [uri]::EscapeDataString($partName) )"
+              Write-Host "Uploading part $partNumber / $totalChunks: $partName ($( [math]::Round((Get-Item $partPath).Length/1MB, 1) ) MB)"
+
+              $response = Invoke-RestMethod -Uri $uploadUrl `
+                -Method POST `
+                -Headers @{
+                  Authorization = "token ${{ secrets.GITHUB_TOKEN }}"
+                  Content-Type = "application/zip"
+                } `
+                -Body ([System.IO.File]::ReadAllBytes($partPath))
+
+              $bytesRead += $read
+              $partNumber++
+            }
+          }
+          finally {
+            $fileStream.Close()
+          }
+
+          Write-Host "Upload complete! Total parts: $($partNumber - 1)"
+          Write-Host ""
+          Write-Host "Download instructions for end users:"
+          Write-Host "1. Download all openclaw-portable.zip.partXX files from the release"
+          Write-Host "2. Combine them with: copy /b openclaw-portable.zip.part* openclaw-portable.zip"
+          Write-Host "3. Extract the ZIP to any folder and run openclaw directly"
